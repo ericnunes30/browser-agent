@@ -10,3 +10,6 @@ Thumbs.db
 # CRX signing key (private, per-machine)
 extension/key.pem
 *.pem
+
+# Runner credential files (contain plaintext secrets — never commit)
+outputsrun-*
