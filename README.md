@@ -51,6 +51,49 @@ unless you explicitly want a persistent background instance.
   extension connects, and waits up to ~35s for the first dial-in. So a fresh session shows
   `Connected` instead of `Error`; `tools/call` answers `TAB_GONE` until the extension connects.
 
+## Add the MCP to your agent
+
+Automatic (per client, idempotent — safe to re-run):
+
+```bash
+browseragent-bridge.exe setup --client opencode         # or: claude-code | claude-desktop
+# Windows one-liner:
+irm https://github.com/ericnunes30/browser-agent/releases/latest/download/install.ps1 | iex
+.\install.ps1 -Client claude-code   # para outro cliente
+```
+
+What `setup` writes (same blocks below, so manual editing gives the identical result):
+
+**Opencode** — `%USERPROFILE%/.config/opencode/opencode.json` (Linux/mac: `~/.config/opencode/opencode.json`), under `"mcp"`:
+
+```json
+"browser-agent": {
+  "type": "local",
+  "command": ["C:\\Users\\VOCE\\AppData\\Local\\BrowserAgent\\browseragent-bridge.exe", "--port", "18765", "--stdio"],
+  "enabled": true,
+  "timeout": 60000
+}
+```
+
+Restart the opencode terminal after editing so it picks up the new MCP. New session → `/mcps` → `browser-agent Connected`.
+
+**Claude Code** — `%USERPROFILE%/.claude.json`, under `"mcpServers"`:
+
+```json
+"browser-agent": {
+  "command": "C:\\Users\\VOCE\\AppData\\Local\\BrowserAgent\\browseragent-bridge.exe",
+  "args": ["--port", "18765", "--stdio"]
+}
+```
+
+**Claude Desktop** — `%APPDATA%/Claude/claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`, Linux: `~/.config/Claude/claude_desktop_config.json`), under `"mcpServers"` — same block as Claude Code. Restart Claude Desktop after editing.
+
+Notes:
+
+- Every client spawns the daemon via stdio (on-demand); nothing stays resident. The daemon exits on stdin EOF.
+- Keep `--port 18765` in sync with `%APPDATA%/BrowserAgent/config.json` (`{"port": 18765}`).
+- The extension must be loaded and its side panel opened at least once so it pairs (token via TOFU) and dials `ws://127.0.0.1:18765/ws`.
+
 ## Troubleshooting
 
 | Symptom | Check / fix |
