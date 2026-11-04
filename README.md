@@ -58,7 +58,7 @@ unless you explicitly want a persistent background instance.
 | `/mcps` shows `browser-agent Error` | Reproduce: `printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n` \| `browseragent-bridge.exe --port 18765 --stdio`. `{"tools":[]}` = daemon OK, extension offline. |
 | `extension_connected:false` in `GET /status` | Open the side panel once (wakes the SW), click **Connect**. Pairing code is in `/status` (`pairing_code`). |
 | Empty tools right after reboot | Normal for ~30s (alarm window). Re-list after the extension connects; the first live list writes the cache. |
-| Token out of sync (WS 403) | `browseragent-bridge.exe --reset-token`, then pair again. |
+| Token out of sync (WS 403) | Self-heals: after 2 failed dials the extension probes `GET /ws` (403=bad token) and re-pairs via TOFU. Fallback: Service Worker console → `await chrome.storage.local.remove(['ba-mcp-token','ba-mcp-port'])`. `daemon --reset-token` only if you want to invalidate everything. |
 | Persistent instance stuck on the port | `browseragent-bridge.exe stop` (on-demand needs the port free or client-forward mode). |
 
 ## Docs

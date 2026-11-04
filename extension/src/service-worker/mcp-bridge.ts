@@ -354,6 +354,23 @@ function onSocketDown(port: number, message: string): void {
     stopKeepAlive();
     return;
   }
+  // Self-heal de token expirado (§3): com token não-vazio, 403 significa
+  // mismatch (daemon regenerou o token ou a pasta foi limpa) — nunca slot
+  // ocupado, que aceitaria o token válido com takeover. Confirma com um
+  // GET /ws (403=token ruim, 400=token ok sem upgrade) e, se ruim, apaga o
+  // token e redisca sem ele para o TOFU entregar o novo via `welcome`.
+  // A partir da 3ª falha seguida, para não mascarar erro transitório.
+  if (reconnectAttempts >= 2) {
+    void (async () => {
+      const t = (await loadToken()) ?? '';
+      if (!t || manualClose) return;
+      if (await isTokenRejected(port, t)) {
+        await chrome.storage.local.remove([TOKEN_KEY]); // mantém a porta
+        reconnectAttempts = 0; // via rápida para o dial TOFU
+        lastError = 'Token expirado — pareando de novo';
+      }
+    })();
+  }
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
     // Após 60 falhas rápidas, vira retry lento (30 s) para sempre — o daemon
     // é on-demand e pode aparecer depois (agente spawnou). Só para manual.
@@ -395,6 +412,17 @@ function onSocketDown(port: number, message: string): void {
 }
 
 /* ──── Recebimento: validação + abuso (SPEC §4) ─────────────────────── */
+
+/** Sonda se o daemon rejeita este token: 403=ruim, 400=ok (falta upgrade
+ *  WS), throw=daemon fora do ar (mantém o token, retry normal). */
+async function isTokenRejected(port: number, token: string): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`);
+    return res.status === 403;
+  } catch {
+    return false;
+  }
+}
 
 function noteProtocolError(): boolean {
   const now = Date.now();

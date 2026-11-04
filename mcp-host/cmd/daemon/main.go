@@ -35,7 +35,7 @@ import (
 	"browseragent/mcp-host/internal/upgrade"
 )
 
-const version = "0.1.1"
+const version = "0.1.2"
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -480,6 +480,7 @@ func setupCmd(args []string) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	client := fs.String("client", "opencode", "client: "+strings.Join(skill.Clients, "|"))
 	portFlag := fs.Int("port", -1, "primary port (-1=config/default)")
+	quiet := fs.Bool("quiet", false, "suppress manual next-steps (caller prints its own)")
 	_ = fs.Parse(args)
 	if !skill.Valid(*client) {
 		fmt.Fprintf(os.Stderr, "setup: unknown client %q (use %s)\n", *client, strings.Join(skill.Clients, "|"))
@@ -511,6 +512,9 @@ func setupCmd(args []string) int {
 		return 1
 	}
 	fmt.Printf("configured %s → %s (port %d)\n", *client, cfgPath, port)
+	if *quiet {
+		return 0
+	}
 	fmt.Println()
 	fmt.Println("Remaining manual step (Chrome does not allow silent install):")
 	fmt.Println("  1. Extract browser-agent.zip anywhere.")

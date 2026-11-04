@@ -43,7 +43,7 @@ Invoke-WebRequest -Uri $zipInfo.Url -OutFile $tmpZip
 
 # The daemon's `setup` does the copy + MCP config; run it from the download
 # so an existing install gets replaced atomically by copyFile (truncate).
-& $tmpExe setup --client $Client
+& $tmpExe setup --client $Client --quiet
 if ($LASTEXITCODE -ne 0) { throw "setup failed (exit $LASTEXITCODE)" }
 
 if (Test-Path $ExtDir) { Remove-Item -Recurse -Force $ExtDir }
