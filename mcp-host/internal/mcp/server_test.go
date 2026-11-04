@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"browseragent/mcp-host/internal/bridge"
 	"browseragent/mcp-host/internal/logs"
@@ -21,11 +23,16 @@ func (f *fakeConn) SendText(s string) error             { f.sent <- s; return ni
 func (f *fakeConn) Close(code int, reason string) error { return nil }
 func (f *fakeConn) RemoteAddr() string                  { return "fake" }
 
-func testServer() (*Server, *bridge.Hub, *fakeConn) {
+func testServer(t *testing.T) (*Server, *bridge.Hub, *fakeConn) {
+	t.Helper()
 	h := bridge.NewHub(queue.New(), logs.NewNop())
 	fc := &fakeConn{sent: make(chan string, 8)}
 	h.SetExtension(fc)
-	return New(h, logs.NewNop(), "0.1.0-test"), h, fc
+	s := New(h, logs.NewNop(), "0.1.0-test")
+	// Isola o cache em disco por teste: não polui %APPDATA% nem vaza
+	// inventário entre testes (ex.: list dinâmica → teste sem extensão).
+	s.cacheFile = t.TempDir() + "/tools-cache.json"
+	return s, h, fc
 }
 
 func rpc(t *testing.T, s *Server, method string, id any, params any) map[string]any {
@@ -68,7 +75,7 @@ func answerFrames(t *testing.T, h *bridge.Hub, fc *fakeConn, n int, toolReply fu
 }
 
 func TestToolsListDynamic(t *testing.T) {
-	s, h, fc := testServer()
+	s, h, fc := testServer(t)
 	answerFrames(t, h, fc, 1, nil)
 	out := rpc(t, s, "tools/list", 1, map[string]any{})
 	res := out["result"].(map[string]any)
@@ -90,7 +97,7 @@ func TestToolsListDynamic(t *testing.T) {
 }
 
 func TestToolsCallEmptyNameIs32602(t *testing.T) {
-	s, _, fc := testServer()
+	s, _, fc := testServer(t)
 	out := rpc(t, s, "tools/call", 2, map[string]any{"name": "", "arguments": map[string]any{}})
 	e := out["error"].(map[string]any)
 	if int(e["code"].(float64)) != -32602 {
@@ -104,7 +111,7 @@ func TestToolsCallEmptyNameIs32602(t *testing.T) {
 }
 
 func TestToolsCallUnknownForwards(t *testing.T) {
-	s, h, fc := testServer()
+	s, h, fc := testServer(t)
 	answerFrames(t, h, fc, 1, func(id, tool string) string {
 		return `{"id":"` + id + `","type":"tool_error","ok":false,"error":{"code":"INTERNAL","message":"unknown tool ` + tool + `"}}`
 	})
@@ -119,7 +126,7 @@ func TestToolsCallUnknownForwards(t *testing.T) {
 }
 
 func TestToolsCallSnapshotRoundTrip(t *testing.T) {
-	s, h, fc := testServer()
+	s, h, fc := testServer(t)
 	answerFrames(t, h, fc, 1, func(id, tool string) string {
 		if tool != "take_snapshot" {
 			t.Errorf("want take_snapshot forwarded, got %s", tool)
@@ -138,7 +145,7 @@ func TestToolsCallSnapshotRoundTrip(t *testing.T) {
 }
 
 func TestToolsCallDeniedIsError(t *testing.T) {
-	s, h, fc := testServer()
+	s, h, fc := testServer(t)
 	answerFrames(t, h, fc, 1, func(id, tool string) string {
 		return `{"id":"` + id + `","type":"tool_error","ok":false,"error":{"code":"DENIED","message":"needs approval"}}`
 	})
@@ -153,7 +160,7 @@ func TestToolsCallDeniedIsError(t *testing.T) {
 }
 
 func TestToolsCallScreenshotImageBlock(t *testing.T) {
-	s, h, fc := testServer()
+	s, h, fc := testServer(t)
 	answerFrames(t, h, fc, 1, func(id, tool string) string {
 		return `{"id":"` + id + `","type":"tool_response","ok":true,"result":{"content":"shot","images":["aGVsbG8="]}}`
 	})
@@ -168,21 +175,49 @@ func TestToolsCallScreenshotImageBlock(t *testing.T) {
 }
 
 func TestNoExtensionTabGone(t *testing.T) {
+	oldWait := waitForExtensionMax
+	waitForExtensionMax = 100 * time.Millisecond
+	defer func() { waitForExtensionMax = oldWait }()
 	h := bridge.NewHub(queue.New(), logs.NewNop())
 	s := New(h, logs.NewNop(), "0.1.0-test")
+	s.cacheFile = t.TempDir() + "/tools-cache.json"
 	out := rpc(t, s, "tools/call", 6, map[string]any{"name": "take_snapshot", "arguments": map[string]any{}})
 	res := out["result"].(map[string]any)
 	if res["isError"] != true {
 		t.Fatalf("want isError TAB_GONE, got %v", res)
 	}
+	// On-demand: sem extensão e sem cache, tools/list responde lista vazia
+	// com sucesso (mantém Connected no opencode) em vez de -32000.
 	out = rpc(t, s, "tools/list", 7, map[string]any{})
-	if e, ok := out["error"].(map[string]any); !ok || int(e["code"].(float64)) != -32000 {
-		t.Fatalf("want -32000 extension unavailable, got %v", out)
+	res2, ok := out["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("want empty tools success, got %v", out)
+	}
+	tools, ok := res2["tools"].([]any)
+	if !ok || len(tools) != 0 {
+		t.Fatalf("want empty tools, got %v", out)
+	}
+}
+
+func TestNoExtensionUsesDiskCache(t *testing.T) {
+	h := bridge.NewHub(queue.New(), logs.NewNop())
+	dir := t.TempDir()
+	cached := `[{"name":"take_snapshot","description":"cached","inputSchema":{"type":"object","required":[]}}]`
+	if err := os.WriteFile(dir+"/tools-cache.json", []byte(cached), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(h, logs.NewNop(), "0.1.0-test")
+	s.cacheFile = dir + "/tools-cache.json"
+	s.loadDiskCache()
+	out := rpc(t, s, "tools/list", 7, map[string]any{})
+	tools := out["result"].(map[string]any)["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("want 1 cached tool, got %v", out)
 	}
 }
 
 func TestInitialize(t *testing.T) {
-	s, _, _ := testServer()
+	s, _, _ := testServer(t)
 	out := rpc(t, s, "initialize", 7, map[string]any{})
 	if out["result"].(map[string]any)["protocolVersion"] != ProtocolVersion {
 		t.Fatalf("bad protocol version: %v", out)
@@ -190,7 +225,7 @@ func TestInitialize(t *testing.T) {
 }
 
 func TestStdioRoundTrip(t *testing.T) {
-	s, h, fc := testServer()
+	s, h, fc := testServer(t)
 	answerFrames(t, h, fc, 2, func(id, tool string) string {
 		return `{"id":"` + id + `","type":"tool_error","ok":false,"error":{"code":"INTERNAL","message":"unknown tool ` + tool + `"}}`
 	})
@@ -218,7 +253,7 @@ func TestStdioRoundTrip(t *testing.T) {
 }
 
 func TestGetTextTruncates(t *testing.T) {
-	s, h, fc := testServer()
+	s, h, fc := testServer(t)
 	big := strings.Repeat("x", 60000)
 	go func() {
 		raw := <-fc.sent

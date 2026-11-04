@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"browseragent/mcp-host/internal/auth"
 	"browseragent/mcp-host/internal/bridge"
 	"browseragent/mcp-host/internal/logs"
 )
@@ -38,6 +41,9 @@ type Server struct {
 	mu          sync.Mutex
 	cachedTools []any
 	haveCache   bool
+	// cacheFile overrides the disk cache path (tests use temp dir to
+	// avoid polluting the real %APPDATA%/BrowserAgent/tools-cache.json).
+	cacheFile string
 }
 
 // New builds a Server.
@@ -45,8 +51,49 @@ func New(hub *bridge.Hub, lg *logs.Logger, version string) *Server {
 	if lg == nil {
 		lg = logs.NewNop()
 	}
-	return &Server{Hub: hub, Log: lg, Version: version, Start: time.Now()}
+	s := &Server{Hub: hub, Log: lg, Version: version, Start: time.Now(), cacheFile: toolsCachePath()}
+	// On-demand (§2): o daemon nasce e morre com a sessão MCP. Sem cache em
+	// disco, o 1º tools/list pós-reboot sempre falharia (TAB_GONE) e o
+	// opencode marcaria o servidor como Error antes da extensão conectar
+	// via alarme (até 30 s). Carrega o último inventário bom para servir
+	// a lista cheia mesmo sem extensão; tools/call ainda aguarda a extensão.
+	s.loadDiskCache()
+	return s
 }
+
+func (s *Server) cachePath() string {
+	if s.cacheFile != "" {
+		return s.cacheFile
+	}
+	return toolsCachePath()
+}
+
+func (s *Server) loadDiskCache() {
+	raw, err := os.ReadFile(s.cachePath())
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var cached []any
+	if err := json.Unmarshal(raw, &cached); err == nil && len(cached) > 0 {
+		s.mu.Lock()
+		s.cachedTools = cached
+		s.haveCache = true
+		s.mu.Unlock()
+	}
+}
+
+func (s *Server) saveDiskCache(tools []any) {
+	raw, err := json.Marshal(tools)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(s.cachePath()), 0o700)
+	_ = os.WriteFile(s.cachePath(), raw, 0o600)
+}
+
+// toolsCachePath persists the last good extension inventory so a fresh
+// on-demand daemon can answer tools/list before the extension dials in.
+func toolsCachePath() string { return filepath.Join(auth.DataDir(), "tools-cache.json") }
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -81,23 +128,63 @@ func okResp(id json.RawMessage, result any) rpcResponse {
 	return rpcResponse{JSONRPC: "2.0", ID: id, Result: result}
 }
 
+// waitForExtensionMax bounds the first-run wait for the alarm-driven
+// extension dial-in (≤30 s) before falling back to empty success.
+// Tests override it to keep the suite fast.
+var waitForExtensionMax = 35 * time.Second
+
 // listTools returns the live extension inventory, falling back to the last
 // good snapshot when the extension is momentarily unreachable.
 func (s *Server) listTools() ([]any, error) {
-	tools, err := s.Hub.ListTools(10000)
-	if err == nil {
+	// Janela on-demand: a extensão conecta via alarme em até 30 s após o
+	// spawn --stdio. Esperar aqui permite ao 1º tools/list (sem cache)
+	// suceder em vez de marcar Error no opencode antes da extensão chegar.
+	if tools, err := s.Hub.ListTools(30000); err == nil {
 		s.mu.Lock()
 		s.cachedTools = tools
 		s.haveCache = true
 		s.mu.Unlock()
+		s.saveDiskCache(tools)
 		return tools, nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.haveCache {
-		return s.cachedTools, nil
+		cached := s.cachedTools
+		s.mu.Unlock()
+		return cached, nil
 	}
-	return nil, err
+	s.mu.Unlock()
+	// Tenta o cache em disco (sessões anteriores) antes de esperar.
+	s.loadDiskCache()
+	s.mu.Lock()
+	if s.haveCache {
+		cached := s.cachedTools
+		s.mu.Unlock()
+		return cached, nil
+	}
+	s.mu.Unlock()
+	// Primeira vez sem nada: aguarda a extensão discar (alarme ≤30 s) em
+	// vez de devolver vazio — assim o 1º list já vem cheio e grava o cache.
+	deadline := time.Now().Add(waitForExtensionMax)
+	for time.Now().Before(deadline) {
+		if s.Hub.Connected() {
+			if tools, err := s.Hub.ListTools(30000); err == nil {
+				s.mu.Lock()
+				s.cachedTools = tools
+				s.haveCache = true
+				s.mu.Unlock()
+				s.saveDiskCache(tools)
+				return tools, nil
+			}
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	// Sem cache e sem extensão: lista vazia com sucesso para manter o
+	// servidor Connected no opencode; o cliente re-lista e tools/call
+	// responde TAB_GONE até a extensão discar.
+	// Erro aqui (-32000) faria o opencode marcar o servidor como Error.
+	return []any{}, nil
 }
 
 // dispatch routes one JSON-RPC request. notify=true means no id → no reply.

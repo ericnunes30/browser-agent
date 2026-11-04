@@ -25,6 +25,12 @@ const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 /** Reconnect: só a extensão disca — 500 ms × 60 tentativas (30 s). */
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_ATTEMPTS = 60;
+/** Slow retry on-demand (§5): alarme que sobrevive ao SW suspenso/reboot.
+ *  setTimeout morre quando o SW suspende (~30 s idle); chrome.alarms acorda
+ *  o SW e o top-level (initMcpBridge) redisca. Sem isso o daemon --stdio
+ *  (vida curta, só durante a sessão MCP) nunca vê a extensão. */
+const RECONNECT_ALARM = 'ba-mcp-reconnect';
+const RECONNECT_ALARM_MIN = 0.5;
 /** Abuso: 10 frames ruins em 10 s → fecha com 4400. */
 const PROTOCOL_WINDOW_MS = 10000;
 const PROTOCOL_MAX_ERRORS = 10;
@@ -128,6 +134,47 @@ async function loadPort(): Promise<number> {
     : MCP_BRIDGE_DEFAULT_PORT;
 }
 
+/** Alarme de reconnect: sobrevive a suspend/reboot, setTimeout não. */
+function ensureReconnectAlarm(): void {
+  try {
+    chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: RECONNECT_ALARM_MIN });
+  } catch {
+    /* sem alarms (testes) — fallback é só setTimeout */
+  }
+}
+
+function clearReconnectAlarm(): void {
+  try {
+    chrome.alarms.clear(RECONNECT_ALARM);
+  } catch {
+    /* ignore */
+  }
+}
+
+let alarmListenerRegistered = false;
+function ensureAlarmListener(): void {
+  if (alarmListenerRegistered) return;
+  alarmListenerRegistered = true;
+  try {
+    chrome.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name !== RECONNECT_ALARM) return;
+      if (manualClose) {
+        clearReconnectAlarm();
+        return;
+      }
+      if (connStatus === 'connected') {
+        clearReconnectAlarm();
+        return;
+      }
+      // SW acordou via alarme e segue desconectado: redisca.
+      // connectBridge tem gate de socket aberto/em-conexão.
+      connectBridge();
+    });
+  } catch {
+    /* sem alarms */
+  }
+}
+
 /* ──── Status / pareamento (tela de pareamento usa via `bridge:*`) ─── */
 
 export function getBridgeState(): BridgeState {
@@ -206,6 +253,7 @@ export async function pairBridge(
 /** Fecha o socket e para o reconnect (mantém o token pareado). */
 export function disconnectBridge(): void {
   manualClose = true;
+  clearReconnectAlarm();
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -271,6 +319,7 @@ function openSocket(port: number, token: string): void {
     connStatus = 'connected';
     lastError = null;
     reconnectAttempts = 0;
+    clearReconnectAlarm();
   };
 
   ws.onmessage = (ev) => {
@@ -300,6 +349,7 @@ function onSocketDown(port: number, message: string): void {
   socket = null;
   lastError = message;
   if (manualClose) {
+    clearReconnectAlarm();
     connStatus = 'disconnected';
     stopKeepAlive();
     return;
@@ -307,6 +357,8 @@ function onSocketDown(port: number, message: string): void {
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
     // Após 60 falhas rápidas, vira retry lento (30 s) para sempre — o daemon
     // é on-demand e pode aparecer depois (agente spawnou). Só para manual.
+    // setTimeout morre se o SW suspender; o alarme garante o wake.
+    ensureReconnectAlarm();
     connStatus = 'connecting';
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(() => {
@@ -325,6 +377,9 @@ function onSocketDown(port: number, message: string): void {
   }
   connStatus = 'connecting';
   reconnectAttempts += 1;
+  // Rede on-demand: se o SW suspender antes dos 500 ms, o alarme (30 s)
+  // acorda e redisca quando o daemon --stdio subir.
+  ensureReconnectAlarm();
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -707,8 +762,12 @@ export function registerMcpBridgeRouter(): void {
  */
 export function initMcpBridge(): void {
   registerMcpBridgeRouter();
+  ensureAlarmListener();
   // Sempre disca no boot do SW: pré-pareamento o daemon aceita via TOFU,
   // pós-pareamento o token guardado (welcome) autentica. Sem gate de token.
+  // O alarme cobre o caso on-demand: se o daemon (--stdio) ainda não subiu,
+  // o SW acorda a cada 30 s e tenta de novo até conectar.
+  ensureReconnectAlarm();
   void (async () => {
     connectBridge(await loadPort());
   })();
