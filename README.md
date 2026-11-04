@@ -53,16 +53,7 @@ unless you explicitly want a persistent background instance.
 
 ## Add the MCP to your agent
 
-Automatic (per client, idempotent — safe to re-run):
-
-```bash
-browseragent-bridge.exe setup --client opencode         # or: claude-code | claude-desktop
-# Windows one-liner:
-irm https://github.com/ericnunes30/browser-agent/releases/latest/download/install.ps1 | iex
-.\install.ps1 -Client claude-code   # para outro cliente
-```
-
-What `setup` writes (same blocks below, so manual editing gives the identical result):
+Manual — add the `browser-agent` block to your client's config file:
 
 **Opencode** — `%USERPROFILE%/.config/opencode/opencode.json` (Linux/mac: `~/.config/opencode/opencode.json`), under `"mcp"`:
 
