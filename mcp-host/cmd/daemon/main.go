@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -34,7 +35,7 @@ import (
 	"browseragent/mcp-host/internal/upgrade"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -55,6 +56,8 @@ func run(args []string) int {
 		return upgradeCmd(args[1:])
 	case "install-skill":
 		return installSkillCmd(args[1:])
+	case "setup":
+		return setupCmd(args[1:])
 	case "--version", "-V", "version":
 		fmt.Println(version)
 		return 0
@@ -73,7 +76,7 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Println("Usage: daemon [--port P] [--stdio] [--mcp-auth TOKEN] [--reset-token]")
-	fmt.Println("       daemon start|stop|status|logs|upgrade|install-skill ...")
+	fmt.Println("       daemon start|stop|status|logs|upgrade|install-skill|setup ...")
 	fmt.Println()
 	fmt.Println("Bind is 127.0.0.1 only. /status is open; /ws needs Bearer <token>.")
 	fmt.Println("Token: " + auth.TokenPath())
@@ -466,4 +469,113 @@ func installSkillCmd(args []string) int {
 	}
 	fmt.Printf("configured %s → %s (port %d)\n", *client, path, port)
 	return 0
+}
+
+// setupCmd is the auto-installer: copies the running binary to the
+// per-user install dir and writes the MCP client block in one step.
+// No admin needed. The Chrome extension itself cannot be installed
+// silently (Chrome requires a manual Load unpacked / Web Store step),
+// so setup prints that as the remaining manual action.
+func setupCmd(args []string) int {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	client := fs.String("client", "opencode", "client: "+strings.Join(skill.Clients, "|"))
+	portFlag := fs.Int("port", -1, "primary port (-1=config/default)")
+	_ = fs.Parse(args)
+	if !skill.Valid(*client) {
+		fmt.Fprintf(os.Stderr, "setup: unknown client %q (use %s)\n", *client, strings.Join(skill.Clients, "|"))
+		return 2
+	}
+	target, err := installTarget()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "setup:", err)
+		return 1
+	}
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "setup: self path:", err)
+		return 1
+	}
+	if !sameFile(self, target) {
+		if err := copyFile(self, target); err != nil {
+			fmt.Fprintln(os.Stderr, "setup: install binary:", err)
+			return 1
+		}
+		fmt.Println("installed:", target)
+	} else {
+		fmt.Println("already installed:", target)
+	}
+	port := config.ResolvePort(*portFlag)
+	cfgPath, err := skill.Install(*client, port, target)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "setup: configure client:", err)
+		return 1
+	}
+	fmt.Printf("configured %s → %s (port %d)\n", *client, cfgPath, port)
+	fmt.Println()
+	fmt.Println("Remaining manual step (Chrome does not allow silent install):")
+	fmt.Println("  1. Extract browser-agent.zip anywhere.")
+	fmt.Println("  2. Open chrome://extensions, enable Developer mode, Load unpacked -> the folder.")
+	fmt.Println("  3. Open the side panel once and click Connect.")
+	return 0
+}
+
+// installTarget is the per-user binary path (no admin required).
+func installTarget() (string, error) {
+	if runtime.GOOS == "windows" {
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			return filepath.Join(local, "BrowserAgent", "browseragent-bridge.exe"), nil
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", fmt.Errorf("cannot determine home directory")
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(home, "AppData", "Local", "BrowserAgent", "browseragent-bridge.exe"), nil
+	}
+	return filepath.Join(home, ".local", "bin", "browseragent-bridge"), nil
+}
+
+func sameFile(a, b string) bool {
+	ra, err := filepath.Abs(a)
+	if err != nil {
+		return false
+	}
+	rb, err := filepath.Abs(b)
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(ra, rb) {
+		return false
+	}
+	fa, err := os.Stat(ra)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(rb)
+	if err != nil {
+		// Target missing but same path → still needs copy.
+		return false
+	}
+	return os.SameFile(fa, fb)
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }

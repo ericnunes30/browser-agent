@@ -27,6 +27,17 @@ go build -o browseragent-bridge.exe ./cmd/daemon
 ./browseragent-bridge.exe install-skill --client opencode  # or: claude-code | claude-desktop
 ```
 
+### Auto installer (Windows, no admin)
+
+```powershell
+irm https://github.com/ericnunes30/browser-agent/releases/latest/download/install.ps1 | iex
+```
+
+Downloads the bridge + extension to `%LOCALAPPDATA%/BrowserAgent/`, writes the MCP client
+config (`setup --client opencode`), and opens `chrome://extensions` for the one manual step
+(Chrome does not allow silent extension installs): Load unpacked → the `extension` folder,
+open the side panel once, click Connect.
+
 ## MCP on-demand lifecycle (no resident daemon)
 
 The agent spawns the daemon per session (`command: [.../browseragent-bridge.exe, --port 18765, --stdio]`).
